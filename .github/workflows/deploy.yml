@@ -195,6 +195,17 @@ jobs:
           fi
           echo "PID 1 runs as non-root"
 
+      # Scan the image that was just built for the non-root check. Only
+      # findings of severity high or above that already have a fix fail
+      # the build; the live image is scanned again on a schedule.
+      - name: Scan the image
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          image: praxvera-nonroot-check:ci
+          fail-build: true
+          severity-cutoff: high
+          only-fixed: true
+
       # The image is built once and exported as a tar. This job has no
       # registry login and a read-only token; publish loads the tar and
       # pushes it.
