@@ -23,8 +23,10 @@ const root = path.join(__dirname, "..");
 const deployPath = process.argv[2] || path.join(root, ".github", "workflows", "deploy.yml");
 const scanPath = process.argv[3] || path.join(root, ".github", "workflows", "image-scan.yml");
 
-const SCAN_SHA = "27805bf3b4e84b4a5c980df22ed233c00390a439";
-const SCAN_USES = "uses: anchore/scan-action@" + SCAN_SHA + " # v7.4.2";
+// Rule, not a value: the scan-action line must be
+// "uses: anchore/scan-action@<40 hex> # vX.Y.Z". Dependabot bumps the SHA and
+// the version comment together, so this test must not pin either one.
+const SCAN_USES_RE = /^uses: anchore\/scan-action@[0-9a-f]{40} # v\d+\.\d+\.\d+$/;
 const LABEL_IMAGE = "praxvera-nonroot-check:ci";
 const LIVE_IMAGE = "ghcr.io/laci141/pubvera-praxvera:latest";
 
@@ -80,6 +82,7 @@ function checkScanSettings(prefix, body, image) {
 // ---- deploy.yml
 const deploy = readLines(deployPath);
 check("deploy.yml exists", deploy !== null);
+let deployScanUses = null;
 if (deploy) {
   const scanLines = [];
   deploy.forEach((l, i) => {
@@ -88,7 +91,8 @@ if (deploy) {
   check("deploy.yml has exactly one anchore/scan-action line (found " + scanLines.length + ")", scanLines.length === 1);
   if (scanLines.length === 1) {
     const at = scanLines[0];
-    check("deploy.yml scan-action pinned to " + SCAN_SHA, deploy[at].trim() === SCAN_USES);
+    deployScanUses = deploy[at].trim();
+    check("deploy.yml scan-action pinned to 40-hex SHA with version comment", SCAN_USES_RE.test(deployScanUses));
     const exp = indexOfTrim(deploy, "- name: Build and export");
     check("deploy.yml scan step before Build and export", exp >= 0 && at < exp);
     const nameAt = at - 1;
@@ -118,7 +122,7 @@ if (scan) {
   const scanAt = scan.findIndex((l) => l.includes("anchore/scan-action"));
   check("image-scan.yml uses anchore/scan-action", scanAt >= 0);
   if (scanAt >= 0) {
-    check("image-scan.yml scan-action SHA equals deploy.yml's", scan[scanAt].trim() === SCAN_USES);
+    check("image-scan.yml scan-action line equals deploy.yml's", deployScanUses !== null && scan[scanAt].trim() === deployScanUses);
     let start = scanAt;
     if (!scan[scanAt].trim().startsWith("- ") && scanAt > 0) start = scanAt - 1;
     checkScanSettings("image-scan.yml", stepBody(scan, start), LIVE_IMAGE);
