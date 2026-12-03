@@ -1,13 +1,16 @@
-// Dockerfile apk upgrade test (OpenSSL 3.5.9-r1 and zlib, by name).
+// Dockerfile apk upgrade test (OpenSSL 3.5.9-r1, zlib and busybox, by name).
 //
 // Run: node tools/dockerfile_apk_upgrade_test.js [path/to/Dockerfile]
 //
 // Grype (--only-fixed --fail-on high) reported libcrypto3 and libssl3
-// 3.5.9-r0 as vulnerable; the fix is 3.5.9-r1. This static check reads the
+// 3.5.9-r0 as vulnerable; the fix is 3.5.9-r1. Busybox CVE-2026-140044 is
+// fixed in 1.37.0-r32 (busybox, busybox-binsh, ssl_client). This static
+// check reads the
 // Dockerfile and asserts, on the final stage only (after the last FROM,
 // comment lines skipped):
 //   (a) exactly one line contains "apk upgrade";
-//   (b) that line has --no-cache, zlib, libcrypto3 and libssl3;
+//   (b) that line has --no-cache, zlib, libcrypto3, libssl3, busybox,
+//       busybox-binsh and ssl_client, each as a whole word;
 //   (c) no "apk upgrade" without a package name;
 //   (d) the final stage has a USER line;
 //   (e) the apk upgrade line comes before the USER line.
@@ -49,7 +52,7 @@ const userIdx = stage.findIndex((l) => l.startsWith("USER "));
 check("(a) exactly one apk upgrade line in the final stage (found " + upgradeIdx.length + ")", upgradeIdx.length === 1);
 const line = upgradeIdx.length ? stage[upgradeIdx[0]] : "";
 const words = line.split(" ").filter((w) => w !== "");
-for (const want of ["--no-cache", "zlib", "libcrypto3", "libssl3"]) {
+for (const want of ["--no-cache", "zlib", "libcrypto3", "libssl3", "busybox", "busybox-binsh", "ssl_client"]) {
   check("(b) apk upgrade line names " + want, words.includes(want));
 }
 
