@@ -115,6 +115,8 @@ func newMux() *http.ServeMux {
 	// (csp_report.go). Not under /api/: the browser posts reports without the
 	// user's token.
 	mux.HandleFunc("/csp-report", handleCSPReport)
+	// The MCP endpoint (mcp.go): one read-only tool, search_nejm.
+	mux.Handle("/mcp", newMCPHandler())
 	return mux
 }
 
@@ -364,22 +366,18 @@ func transportCategory(err error) string {
 	return "connection error"
 }
 
-func handleSearch(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "only POST", http.StatusMethodNotAllowed)
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
-	var req searchRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
-			return
-		}
-		http.Error(w, "invalid JSON", http.StatusBadRequest)
-		return
-	}
+// searchFailure is a failed search as the web handler answers it: the status,
+// the {"error": Msg} text and, for a 429 upstream, the Retry-After value.
+type searchFailure struct {
+	Code       int
+	Msg        string
+	RetryAfter string
+}
+
+// validateSearchRequest applies the paging defaults to req and checks it.
+// msg == "" means valid; otherwise code and msg are what handleSearch answers
+// with. The messages carry nothing but fixed text and the year bounds.
+func validateSearchRequest(req *searchRequest) (code int, msg string) {
 	if req.PerPage <= 0 || req.PerPage > maxPerPage {
 		req.PerPage = 20
 	}
@@ -387,23 +385,26 @@ func handleSearch(w http.ResponseWriter, r *http.Request) {
 		req.Page = 1
 	}
 	if req.Page > maxBasicResults/req.PerPage {
-		http.Error(w, "page beyond the OpenAlex 10,000-result paging limit — refine the search", http.StatusBadRequest)
-		return
+		return http.StatusBadRequest, "page beyond the OpenAlex 10,000-result paging limit — refine the search"
 	}
 
 	// A year of 0 means "not set" and is not checked.
 	maxYear := time.Now().Year() + 1
 	for _, y := range []int{req.FromYear, req.ToYear} {
 		if y != 0 && (y < minYear || y > maxYear) {
-			http.Error(w, fmt.Sprintf("year out of range (%d to %d)", minYear, maxYear), http.StatusBadRequest)
-			return
+			return http.StatusBadRequest, fmt.Sprintf("year out of range (%d to %d)", minYear, maxYear)
 		}
 	}
 	if req.FromYear != 0 && req.ToYear != 0 && req.FromYear > req.ToYear {
-		http.Error(w, "from_year must not be greater than to_year", http.StatusBadRequest)
-		return
+		return http.StatusBadRequest, "from_year must not be greater than to_year"
 	}
+	return 0, ""
+}
 
+// runSearch sends one validated search to OpenAlex and builds the response.
+// ctx bounds the request together with openAlexTimeout. A failure carries
+// only fixed text: never the URL, the API key or the upstream body.
+func runSearch(ctx context.Context, req searchRequest) (searchResponse, *searchFailure) {
 	filters := []string{"primary_location.source.issn:" + nejmISSN}
 	if req.FromYear > 0 && req.ToYear > 0 {
 		filters = append(filters, fmt.Sprintf("publication_year:%d-%d", req.FromYear, req.ToYear))
@@ -447,38 +448,38 @@ func handleSearch(w http.ResponseWriter, r *http.Request) {
 	apiURL := base + "/works?" + params.Encode()
 
 	client := &http.Client{Timeout: openAlexTimeout}
-	resp, err := client.Get(apiURL)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
 		// err embeds the URL with api_key: log a category only.
 		log.Printf("openalex request failed: %s", transportCategory(err))
 		code, msg := transportError(err)
-		writeJSONError(w, code, msg)
-		return
+		return searchResponse{}, &searchFailure{Code: code, Msg: msg}
+	}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		// err embeds the URL with api_key: log a category only.
+		log.Printf("openalex request failed: %s", transportCategory(err))
+		code, msg := transportError(err)
+		return searchResponse{}, &searchFailure{Code: code, Msg: msg}
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, "read error")
-		return
+		return searchResponse{}, &searchFailure{Code: http.StatusBadGateway, Msg: "read error"}
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		// The body may echo the query string (with api_key): log the status only.
 		log.Printf("openalex HTTP %d", resp.StatusCode)
 		code, msg, retryAfter := upstreamError(resp.StatusCode, resp.Header.Get("Retry-After"))
-		if retryAfter != "" {
-			w.Header().Set("Retry-After", retryAfter)
-		}
-		writeJSONError(w, code, msg)
-		return
+		return searchResponse{}, &searchFailure{Code: code, Msg: msg, RetryAfter: retryAfter}
 	}
 
 	var oaResp openAlexResponse
 	if err := json.Unmarshal(body, &oaResp); err != nil {
 		log.Print("openalex response parse error")
-		writeJSONError(w, http.StatusBadGateway, "parse error")
-		return
+		return searchResponse{}, &searchFailure{Code: http.StatusBadGateway, Msg: "parse error"}
 	}
 
 	articles := make([]article, 0, len(oaResp.Results))
@@ -505,11 +506,42 @@ func handleSearch(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	out := searchResponse{
+	return searchResponse{
 		Total:         oaResp.Meta.Count,
 		Page:          req.Page,
 		Articles:      articles,
 		OpenAlexQuery: shared.Encode(),
+	}, nil
+}
+
+func handleSearch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "only POST", http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
+	var req searchRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return
+	}
+	if code, msg := validateSearchRequest(&req); msg != "" {
+		http.Error(w, msg, code)
+		return
+	}
+
+	out, fail := runSearch(r.Context(), req)
+	if fail != nil {
+		if fail.RetryAfter != "" {
+			w.Header().Set("Retry-After", fail.RetryAfter)
+		}
+		writeJSONError(w, fail.Code, fail.Msg)
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")

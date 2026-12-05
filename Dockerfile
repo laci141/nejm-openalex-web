@@ -1,7 +1,8 @@
 FROM golang:1.27.4-alpine@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf AS web-builder
 WORKDIR /build
-COPY go.mod ./
-COPY main.go version.go csp.go csp_report.go index.html ./
+COPY go.mod go.sum ./
+RUN go mod download
+COPY main.go mcp.go version.go csp.go csp_report.go index.html ./
 # The CalVer version from the release workflow; "dev" for any other build.
 # -X names the variable main.appVersion: for package main the linker uses
 # "main", not the module path. The target is the package (.), not ./main.go:
